@@ -9,7 +9,7 @@ from langgraph.graph.message import add_messages
 from dotenv import load_dotenv
 load_dotenv()
 
-llm = ChatOpenAI(model_name="gpt-4o-mini", temperature=0.0, max_tokens=4000)
+llm = ChatOpenAI(model_name="gpt-6-luna", max_tokens=4000)
 
 
 class ChatbotState(TypedDict):

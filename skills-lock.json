@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "langsmith-trace": {
+      "commit": "187067bffc807f081db6a302317e33ada331dabd",
+      "computedHash": "935b92c84d084684347dc2caf25dcf28b373f950316abc5b19306641a72d9eae",
+      "skillPath": "config/skills/langsmith-trace/SKILL.md",
+      "source": "langchain-ai/langsmith-skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

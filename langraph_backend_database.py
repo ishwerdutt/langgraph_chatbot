@@ -10,7 +10,7 @@ from dotenv import load_dotenv
 import sqlite3
 load_dotenv()
 
-llm = ChatOpenAI(model_name="gpt-4o-mini", temperature=0.0, max_tokens=4000)
+llm = ChatOpenAI(model_name="gpt-6-luna", max_tokens=4000)
 
 
 class ChatbotState(TypedDict):
@@ -40,14 +40,24 @@ graph.add_edge("chatNode", END)
 chatbot = graph.compile(checkpointer=checkpointer)
 
 
-def chat_stream(prompt: str, thread_id: str) -> Iterator[str]:
+def chat_stream(
+    prompt: str, thread_id: str, config: dict | None = None
+) -> Iterator[str]:
     """Yield assistant text chunks from one conversation's LangGraph thread."""
     if not prompt.strip():
         return
 
+    stream_config = {
+        "configurable": {"thread_id": thread_id},
+        "metadata": {"thread_id": str(thread_id)},
+        "run_name": "chat_turn",
+    }
+    if config:
+        stream_config.update(config)
+
     for message_chunk, metadata in chatbot.stream(
         {"messages": [HumanMessage(content=prompt.strip())]},
-        config={"configurable": {"thread_id": thread_id}},
+        config=stream_config,
         stream_mode="messages",
     ):
         if metadata.get("langgraph_node") == "chatNode" and isinstance(
@@ -57,10 +67,15 @@ def chat_stream(prompt: str, thread_id: str) -> Iterator[str]:
                 yield message_chunk.content
 
 
-def generate_title(user_message: str) -> str:
+def generate_title(user_message: str, thread_id: str | None = None) -> str:
     """Generate a title for a chat based on the user's first message."""
     prompt = f"Summarize this messafe in a 3-5 word chat tilte (no quotes): {user_message}"
-    return llm.invoke(prompt, max_tokens=20).content.strip()
+    invoke_config = (
+        {"metadata": {"thread_id": str(thread_id)}, "run_name": "generate_title"}
+        if thread_id is not None
+        else None
+    )
+    return llm.invoke(prompt, max_tokens=20, config=invoke_config).content.strip()
 
 
 _TITLE_DB_PATH = "chat_titles.db"

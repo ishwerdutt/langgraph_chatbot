@@ -51,7 +51,17 @@ if 'thread_titles' not in st.session_state:
 
 add_thread(st.session_state['thread_id'])
 
-CONFIG = {'configurable': {'thread_id': st.session_state['thread_id']}}
+# configuration
+
+CONFIG = {
+    "configurable": {
+        "thread_id": st.session_state['thread_id']
+    },
+    "metadata": {
+        "thread_id": str(st.session_state['thread_id'])
+    },
+    "run_name": "chat_turn",
+}
 
 ## Side bar ui
 st.sidebar.title('Chat History')
@@ -90,7 +100,7 @@ user_input = st.chat_input('Type here')
 if user_input:
     current_thread = str(st.session_state['thread_id'])
     if current_thread not in st.session_state['thread_titles']:
-        title = generate_title(user_input)
+        title = generate_title(user_input, thread_id=current_thread)
         st.session_state['thread_titles'][current_thread] = title
         save_thread_title(current_thread, title)
 
@@ -101,7 +111,7 @@ if user_input:
 
     with st.chat_message('assistant'):
         ai_message = st.write_stream(
-            chat_stream(user_input, CONFIG['configurable']['thread_id'])
+            chat_stream(user_input, CONFIG['configurable']['thread_id'], config=CONFIG)
         )
     # first add the message to message_history
     st.session_state['message_history'].append({'role': 'assistant', 'content': ai_message})
