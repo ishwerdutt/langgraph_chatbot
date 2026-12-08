@@ -1,6 +1,14 @@
 import streamlit as st
 
-from langgraph_backend import chat_stream, chatbot, generate_title
+from langraph_backend_database import (
+    chat_stream,
+    chatbot,
+    generate_title,
+    load_thread_titles,
+    retrieve_all_thread,
+    save_thread_title,
+)
+
 from langchain_core.messages import HumanMessage
 import uuid
 
@@ -36,10 +44,10 @@ if 'thread_id' not in st.session_state:
     st.session_state['thread_id'] = generate_thread_id()
     
 if 'chat_threads' not in st.session_state:
-    st.session_state['chat_threads'] = []
+    st.session_state['chat_threads'] = list(retrieve_all_thread())
     
 if 'thread_titles' not in st.session_state:
-    st.session_state['thread_titles'] = {}
+    st.session_state['thread_titles'] = load_thread_titles()
 
 add_thread(st.session_state['thread_id'])
 
@@ -54,7 +62,7 @@ if st.sidebar.button('New Chat'):
 st.sidebar.header('Recent Chats')
 
 for thread_id in st.session_state['chat_threads'][::-1]:
-    title = st.session_state['thread_titles'].get(thread_id, 'NewChat')
+    title = st.session_state['thread_titles'].get(str(thread_id), 'NewChat')
     if st.sidebar.button(title, key=str(thread_id)):
         st.session_state['thread_id'] = thread_id
         messages = load_conversation(thread_id)
@@ -80,9 +88,11 @@ for message in st.session_state['message_history']:
 user_input = st.chat_input('Type here')
 
 if user_input:
-    current_thread = st.session_state['thread_id']
+    current_thread = str(st.session_state['thread_id'])
     if current_thread not in st.session_state['thread_titles']:
-        st.session_state['thread_titles'][current_thread] = generate_title(user_input)
+        title = generate_title(user_input)
+        st.session_state['thread_titles'][current_thread] = title
+        save_thread_title(current_thread, title)
 
     # first add the message to message_history
     st.session_state['message_history'].append({'role': 'user', 'content': user_input})

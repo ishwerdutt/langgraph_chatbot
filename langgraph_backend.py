@@ -1,3 +1,4 @@
+import sqlite3
 from collections.abc import Iterator
 from langgraph.graph import StateGraph, START, END
 from typing import TypedDict, Annotated
@@ -60,8 +61,36 @@ def generate_title(user_message: str) -> str:
     prompt = f"Summarize this messafe in a 3-5 word chat tilte (no quotes): {user_message}"
     return llm.invoke(prompt, max_tokens=20).content.strip()
 
+
+_TITLE_DB_PATH = "chat_titles.db"
+
+
+def _init_title_db() -> None:
+    with sqlite3.connect(_TITLE_DB_PATH) as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS thread_titles (thread_id TEXT PRIMARY KEY, title TEXT NOT NULL)"
+        )
+
+
+def save_thread_title(thread_id: str, title: str) -> None:
+    """Persist a thread's title in SQLite."""
+    _init_title_db()
+    with sqlite3.connect(_TITLE_DB_PATH) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO thread_titles (thread_id, title) VALUES (?, ?)",
+            (str(thread_id), title),
+        )
+
+
+def load_thread_titles() -> dict[str, str]:
+    """Load all saved thread titles from SQLite."""
+    _init_title_db()
+    with sqlite3.connect(_TITLE_DB_PATH) as conn:
+        rows = conn.execute("SELECT thread_id, title FROM thread_titles").fetchall()
+    return dict(rows)
+
 if __name__ == "__main__":
     prompt = input("Enter your message: ")
     for chunk in chat_stream(prompt, "cli"):
         print(chunk, end="", flush=True)
-    print()
+    
