@@ -1,12 +1,19 @@
 import json
 import os
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Annotated, TypedDict
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
-from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage
+from langchain_core.messages import (
+    AIMessage,
+    AIMessageChunk,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+)
 from langchain_core.tools import tool
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
@@ -14,6 +21,7 @@ from langgraph.prebuilt import ToolNode, tools_condition
 from langchain_community.tools import DuckDuckGoSearchRun 
 
 from backend.config import (
+    BASE_DIR,
     TITLE_MAX_TOKENS,
     build_chat_config,
     build_title_config,
@@ -86,7 +94,47 @@ def search_web(query: str) -> str:
         return f"Error during search: {str(e)}"    
 
 
-tools = [get_stock_price, search_web]
+UPLOADS_DIR = BASE_DIR / "uploads"
+
+
+@tool
+def upload_file(filename: str, content: str) -> str:
+    """Save text content to a file in the uploads directory."""
+    safe_name = Path(filename).name
+    if not safe_name:
+        return "Error: Invalid filename."
+    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    target = UPLOADS_DIR / safe_name
+    target.write_text(content, encoding="utf-8")
+    return f"Saved '{safe_name}' ({len(content)} chars)."
+
+
+@tool
+def read_file(filename: str) -> str:
+    """Read and return the contents of a file from the uploads directory."""
+    safe_name = Path(filename).name
+    target = UPLOADS_DIR / safe_name
+    if not target.is_file():
+        return f"Error: File '{safe_name}' not found in uploads."
+    return target.read_text(encoding="utf-8")
+
+
+@tool
+def list_files() -> str:
+    """List all uploaded files in the uploads directory, newest first."""
+    if not UPLOADS_DIR.exists():
+        return "No files have been uploaded yet."
+    files = sorted(
+        (p for p in UPLOADS_DIR.iterdir() if p.is_file()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    if not files:
+        return "No files have been uploaded yet."
+    return "Uploaded files (newest first):\n" + "\n".join(f"- {f.name}" for f in files)
+
+
+tools = [get_stock_price, search_web, upload_file, read_file, list_files]
 # binding the llm to these tools
 llm_with_tools = llm.bind_tools(tools)
 
@@ -95,11 +143,21 @@ class ChatbotState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
 
 
+SYSTEM_PROMPT = SystemMessage(
+    content=(
+        "You are a helpful assistant with access to tools. "
+        "When the user asks about an uploaded document or file without giving its exact name, "
+        "call `list_files` first to see the available files (newest first), then call `read_file`."
+    )
+)
+
+
 def chatNode(state: ChatbotState) -> ChatbotState:
     response: AIMessageChunk | None = None
+    messages = [SYSTEM_PROMPT, *state["messages"]]
     # Streaming inside the node lets chatbot.stream(..., stream_mode="messages")
     # forward model chunks directly to the Streamlit frontend.
-    for chunk in llm_with_tools.stream(state["messages"]):
+    for chunk in llm_with_tools.stream(messages):
         response = chunk if response is None else response + chunk
 
     if response is None:
@@ -164,10 +222,12 @@ def chat_stream(
 
 
 def generate_title(user_message: str, thread_id: str | None = None) -> str:
-    """Generate a title for a chat based on the user's first message."""
-    prompt = f"Summarize this messafe in a 3-5 word chat tilte (no quotes): {user_message}"
-    invoke_config = build_title_config(thread_id) if thread_id is not None else None
-    return llm.invoke(prompt, max_tokens=TITLE_MAX_TOKENS, config=invoke_config).content.strip()
+    """Create a short sidebar title from the first few words of the user's message."""
+    words = user_message.strip().split()
+    if not words:
+        return "New Chat"
+    title = " ".join(words[:5])
+    return title[:40].rstrip() + ("..." if len(title) > 40 or len(words) > 5 else "")
 
 
 if __name__ == "__main__":

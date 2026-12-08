@@ -11,7 +11,7 @@ TITLE_DB_PATH = BASE_DIR / "chat_titles.db"
 LLM_MODEL = "gpt-6-luna"
 
 LLM_MAX_TOKENS = 4000
-TITLE_MAX_TOKENS = 20
+TITLE_MAX_TOKENS = 500
 
 CHAT_RUN_NAME = "chat_turn"
 TITLE_RUN_NAME = "generate_title"

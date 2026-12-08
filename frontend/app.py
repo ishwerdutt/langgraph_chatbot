@@ -11,11 +11,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from backend.config import build_chat_config
 from backend.database import load_thread_titles, retrieve_all_thread, save_thread_title
-from backend.graph import _extract_text, chat_stream, chatbot, generate_title
+from backend.graph import UPLOADS_DIR, _extract_text, chat_stream, chatbot, generate_title
 
 
-def generate_thread_id():
-    return uuid.uuid4()
+def generate_thread_id() -> str:
+    return str(uuid.uuid4())
 
 
 def reset_chat():
@@ -26,8 +26,9 @@ def reset_chat():
 
 
 def add_thread(thread_id):
-    if thread_id not in st.session_state["chat_threads"]:
-        st.session_state["chat_threads"].append(thread_id)
+    tid = str(thread_id)
+    if tid not in st.session_state["chat_threads"]:
+        st.session_state["chat_threads"].append(tid)
 
 
 def load_conversation(thread_id):
@@ -49,18 +50,26 @@ if "thread_titles" not in st.session_state:
 
 add_thread(st.session_state["thread_id"])
 
-CONFIG = build_chat_config(st.session_state["thread_id"])
-
 # Sidebar UI
 st.sidebar.title("Chat History")
 
 if st.sidebar.button("New Chat"):
     reset_chat()
 
+uploaded_file = st.sidebar.file_uploader(
+    "Upload a document",
+    type=["txt", "md", "py", "json", "csv", "log"],
+)
+if uploaded_file is not None:
+    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    target_path = UPLOADS_DIR / Path(uploaded_file.name).name
+    target_path.write_bytes(uploaded_file.getvalue())
+    st.sidebar.success(f"Uploaded `{target_path.name}`")
+
 st.sidebar.header("Recent Chats")
 
 for thread_id in st.session_state["chat_threads"][::-1]:
-    title = st.session_state["thread_titles"].get(str(thread_id), "NewChat")
+    title = st.session_state["thread_titles"].get(str(thread_id)) or "New Chat"
     if st.sidebar.button(title, key=str(thread_id)):
         st.session_state["thread_id"] = thread_id
         messages = load_conversation(thread_id)
@@ -83,8 +92,9 @@ for message in st.session_state["message_history"]:
 user_input = st.chat_input("Type here")
 
 if user_input:
+    CONFIG = build_chat_config(st.session_state["thread_id"])
     current_thread = str(st.session_state["thread_id"])
-    if current_thread not in st.session_state["thread_titles"]:
+    if not st.session_state["thread_titles"].get(current_thread):
         title = generate_title(user_input, thread_id=current_thread)
         st.session_state["thread_titles"][current_thread] = title
         save_thread_title(current_thread, title)
