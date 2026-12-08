@@ -1,22 +1,24 @@
-import sqlite3
 from collections.abc import Iterator
-from langgraph.graph import StateGraph, START, END
-from typing import TypedDict, Annotated
-from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage
-from langchain_openai import ChatOpenAI
-from langgraph.checkpoint.sqlite import SqliteSaver
-from langgraph.graph.message import add_messages
-from dotenv import load_dotenv
-import sqlite3
-load_dotenv()
+from typing import Annotated, TypedDict
 
-llm = ChatOpenAI(model_name="gpt-6-luna", max_tokens=4000)
+from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
+
+from backend.config import (
+    TITLE_MAX_TOKENS,
+    build_chat_config,
+    build_title_config,
+    llm,
+)
+from backend.database import checkpointer
 
 
 class ChatbotState(TypedDict):
     # LangGraph merges each node's returned messages into this conversation.
     messages: Annotated[list[BaseMessage], add_messages]
-    
+
+
 def chatNode(state: ChatbotState) -> ChatbotState:
     response: AIMessageChunk | None = None
     # Streaming inside the node lets chatbot.stream(..., stream_mode="messages")
@@ -30,8 +32,6 @@ def chatNode(state: ChatbotState) -> ChatbotState:
     # Store the completed assistant turn while tokens stream to the frontend.
     return {"messages": [AIMessage(content=response.content)]}
 
-conn = sqlite3.connect(database="chatbot.db", check_same_thread=False)
-checkpointer = SqliteSaver(conn=conn)
 
 graph = StateGraph(ChatbotState)
 graph.add_node("chatNode", chatNode)
@@ -47,11 +47,7 @@ def chat_stream(
     if not prompt.strip():
         return
 
-    stream_config = {
-        "configurable": {"thread_id": thread_id},
-        "metadata": {"thread_id": str(thread_id)},
-        "run_name": "chat_turn",
-    }
+    stream_config = build_chat_config(thread_id)
     if config:
         stream_config.update(config)
 
@@ -70,51 +66,12 @@ def chat_stream(
 def generate_title(user_message: str, thread_id: str | None = None) -> str:
     """Generate a title for a chat based on the user's first message."""
     prompt = f"Summarize this messafe in a 3-5 word chat tilte (no quotes): {user_message}"
-    invoke_config = (
-        {"metadata": {"thread_id": str(thread_id)}, "run_name": "generate_title"}
-        if thread_id is not None
-        else None
-    )
-    return llm.invoke(prompt, max_tokens=20, config=invoke_config).content.strip()
+    invoke_config = build_title_config(thread_id) if thread_id is not None else None
+    return llm.invoke(prompt, max_tokens=TITLE_MAX_TOKENS, config=invoke_config).content.strip()
 
-
-_TITLE_DB_PATH = "chat_titles.db"
-
-
-def _init_title_db() -> None:
-    with sqlite3.connect(_TITLE_DB_PATH) as conn:
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS thread_titles (thread_id TEXT PRIMARY KEY, title TEXT NOT NULL)"
-        )
-
-
-def save_thread_title(thread_id: str, title: str) -> None:
-    """Persist a thread's title in SQLite."""
-    _init_title_db()
-    with sqlite3.connect(_TITLE_DB_PATH) as conn:
-        conn.execute(
-            "INSERT OR REPLACE INTO thread_titles (thread_id, title) VALUES (?, ?)",
-            (str(thread_id), title),
-        )
-
-
-def load_thread_titles() -> dict[str, str]:
-    """Load all saved thread titles from SQLite."""
-    _init_title_db()
-    with sqlite3.connect(_TITLE_DB_PATH) as conn:
-        rows = conn.execute("SELECT thread_id, title FROM thread_titles").fetchall()
-    return dict(rows)
-
-
-def retrieve_all_thread():
-    all_threads = set()
-    for checkpoint in checkpointer.list(None):
-        all_threads.add(checkpoint.config["configurable"]["thread_id"])
-    return all_threads
 
 if __name__ == "__main__":
     prompt = input("Enter your message: ")
     for chunk in chat_stream(prompt, "cli"):
         print(chunk, end="", flush=True)
     print()
-    
