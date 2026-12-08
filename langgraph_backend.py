@@ -55,6 +55,11 @@ def chat_stream(prompt: str, thread_id: str) -> Iterator[str]:
                 yield message_chunk.content
 
 
+def generate_title(user_message: str) -> str:
+    """Generate a title for a chat based on the user's first message."""
+    prompt = f"Summarize this messafe in a 3-5 word chat tilte (no quotes): {user_message}"
+    return llm.invoke(prompt, max_tokens=20).content.strip()
+
 if __name__ == "__main__":
     prompt = input("Enter your message: ")
     for chunk in chat_stream(prompt, "cli"):
