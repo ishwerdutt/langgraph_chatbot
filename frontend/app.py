@@ -3,7 +3,7 @@ from pathlib import Path
 import uuid
 
 import streamlit as st
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage
 
 # Ensure project root is on sys.path when invoked via `streamlit run frontend/app.py`
 
@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from backend.config import build_chat_config
 from backend.database import load_thread_titles, retrieve_all_thread, save_thread_title
-from backend.graph import chat_stream, chatbot, generate_title
+from backend.graph import _extract_text, chat_stream, chatbot, generate_title
 
 
 def generate_thread_id():
@@ -68,9 +68,11 @@ for thread_id in st.session_state["chat_threads"][::-1]:
         temp_messages = []
         for message in messages:
             if isinstance(message, HumanMessage):
-                temp_messages.append({"role": "user", "content": message.content})
-            else:
-                temp_messages.append({"role": "assistant", "content": message.content})
+                temp_messages.append({"role": "user", "content": _extract_text(message.content)})
+            elif isinstance(message, AIMessage):
+                text = _extract_text(message.content)
+                if text:
+                    temp_messages.append({"role": "assistant", "content": text})
         st.session_state["message_history"] = temp_messages
 
 # Loading the conversation history
