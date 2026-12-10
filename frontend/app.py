@@ -1,3 +1,4 @@
+import asyncio
 import sys
 from pathlib import Path
 import uuid
@@ -11,7 +12,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from backend.config import build_chat_config
 from backend.database import load_thread_titles, retrieve_all_thread, save_thread_title
-from backend.graph import UPLOADS_DIR, _extract_text, chat_stream, chatbot, generate_title
+from backend.graph import (
+    UPLOADS_DIR,
+    _extract_text,
+    chat_stream_sync,
+    generate_title,
+    load_conversation as load_async_conversation,
+)
 
 
 def generate_thread_id() -> str:
@@ -31,11 +38,6 @@ def add_thread(thread_id):
         st.session_state["chat_threads"].append(tid)
 
 
-def load_conversation(thread_id):
-    state = chatbot.get_state(config={"configurable": {"thread_id": thread_id}})
-    return state.values.get("messages", [])
-
-
 if "message_history" not in st.session_state:
     st.session_state["message_history"] = []
 
@@ -43,10 +45,10 @@ if "thread_id" not in st.session_state:
     st.session_state["thread_id"] = generate_thread_id()
 
 if "chat_threads" not in st.session_state:
-    st.session_state["chat_threads"] = list(retrieve_all_thread())
+    st.session_state["chat_threads"] = list(asyncio.run(retrieve_all_thread()))
 
 if "thread_titles" not in st.session_state:
-    st.session_state["thread_titles"] = load_thread_titles()
+    st.session_state["thread_titles"] = asyncio.run(load_thread_titles())
 
 add_thread(st.session_state["thread_id"])
 
@@ -72,7 +74,7 @@ for thread_id in st.session_state["chat_threads"][::-1]:
     title = st.session_state["thread_titles"].get(str(thread_id)) or "New Chat"
     if st.sidebar.button(title, key=str(thread_id)):
         st.session_state["thread_id"] = thread_id
-        messages = load_conversation(thread_id)
+        messages = asyncio.run(load_async_conversation(thread_id))
 
         temp_messages = []
         for message in messages:
@@ -97,14 +99,47 @@ if user_input:
     if not st.session_state["thread_titles"].get(current_thread):
         title = generate_title(user_input, thread_id=current_thread)
         st.session_state["thread_titles"][current_thread] = title
-        save_thread_title(current_thread, title)
+        asyncio.run(save_thread_title(current_thread, title))
 
     st.session_state["message_history"].append({"role": "user", "content": user_input})
     with st.chat_message("user"):
         st.text(user_input)
 
     with st.chat_message("assistant"):
-        ai_message = st.write_stream(
-            chat_stream(user_input, CONFIG["configurable"]["thread_id"], config=CONFIG)
-        )
+        tool_activity = st.container()
+        tool_statuses = {}
+
+        def response_stream():
+            for event in chat_stream_sync(
+                user_input,
+                CONFIG["configurable"]["thread_id"],
+                config=CONFIG,
+            ):
+                event_type = event["type"]
+                tool_name = event.get("name", "tool")
+                run_id = event.get("run_id", tool_name)
+
+                if event_type == "tool_start":
+                    with tool_activity:
+                        tool_statuses[run_id] = st.status(
+                            f"Using tool: {tool_name}",
+                            expanded=True,
+                        )
+                elif event_type in ("tool_end", "tool_error"):
+                    status = tool_statuses.pop(run_id, None)
+                    if status is not None:
+                        failed = event_type == "tool_error"
+                        status.update(
+                            label=(
+                                f"Tool failed: {tool_name}"
+                                if failed
+                                else f"Used tool: {tool_name}"
+                            ),
+                            state="error" if failed else "complete",
+                            expanded=False,
+                        )
+                elif event_type == "text":
+                    yield event["text"]
+
+        ai_message = st.write_stream(response_stream())
     st.session_state["message_history"].append({"role": "assistant", "content": ai_message})

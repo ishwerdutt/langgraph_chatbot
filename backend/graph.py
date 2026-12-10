@@ -1,11 +1,10 @@
-import json
+import asyncio
 import os
-from collections.abc import Iterator
-from pathlib import Path
-from typing import Annotated, TypedDict
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
-from urllib.request import urlopen
+import queue
+import sys
+import threading
+from collections.abc import AsyncIterator, Iterator
+from typing import Annotated, Literal, TypedDict
 
 from langchain_core.messages import (
     AIMessage,
@@ -14,133 +13,45 @@ from langchain_core.messages import (
     HumanMessage,
     SystemMessage,
 )
-from langchain_core.tools import tool
-from langgraph.graph import END, START, StateGraph
+from langchain_core.tools import BaseTool
+from langchain_mcp_adapters.client import MultiServerMCPClient
+from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.graph import START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode, tools_condition
-from langchain_community.tools import DuckDuckGoSearchRun 
+from langgraph.graph.state import CompiledStateGraph
 
 from backend.config import (
     BASE_DIR,
-    TITLE_MAX_TOKENS,
     build_chat_config,
-    build_title_config,
     llm,
 )
-from backend.database import checkpointer
+from backend.database import CHATBOT_DB_PATH, async_checkpointer_factory
 
-# tools
-# stock tool
-
-@tool
-def get_stock_price(symbol: str) -> str:
-    """Get the latest available stock price for a given symbol."""
-
-    api_key = os.getenv("ALPHA_VANTAGE_API_KEY")
-
-    if not api_key:
-        return "Error: Alpha Vantage API key is missing."
-
-    params = {
-        "function": "GLOBAL_QUOTE",
-        "symbol": symbol.upper(),
-        "apikey": api_key
+MCP_SERVER_CONFIG = {
+    "chatbot-tools": {
+        "transport": "stdio",
+        "command": os.fspath(sys.executable),
+        "args": ["-m", "backend.mcp_server"],
+        "cwd": os.fspath(BASE_DIR),
     }
-
-    url = "https://www.alphavantage.co/query?" + urlencode(params)
-
-    try:
-        with urlopen(url, timeout=15) as response:
-            data = json.loads(response.read().decode("utf-8"))
-
-        quote = data.get("Global Quote", {})
-
-        if not quote:
-            message = (
-                data.get("Note")
-                or data.get("Information")
-                or data.get("Error Message")
-                or "No quote data available."
-            )
-            return f"Error: {message}"
-
-        price = quote.get("05. price")
-
-        if price is None:
-            return f"Error: Price unavailable for {symbol}."
-
-        return (
-            f"The current stock price for {symbol.upper()} "
-            f"is ${float(price):.2f}."
-        )
-
-    except HTTPError as e:
-        return f"HTTP Error: {e.code}"
-
-    except URLError as e:
-        return f"Network Error: {e.reason}"
-
-    except (ValueError, KeyError) as e:
-        return f"Data parsing error: {e}"
-    
-# srach tool
-@tool
-def search_web(query: str) -> str:
-    """Search the web using DuckDuckGo and return the top result."""
-    try:
-        search_results = DuckDuckGoSearchRun().run(query)
-        return search_results or "No results found."
-    except Exception as e:
-        return f"Error during search: {str(e)}"    
-
-
+}
+MCP_CLIENT = MultiServerMCPClient(MCP_SERVER_CONFIG)
 UPLOADS_DIR = BASE_DIR / "uploads"
+_ASYNC_LOOP: asyncio.AbstractEventLoop | None = None
+_ASYNC_LOOP_LOCK = threading.Lock()
 
-
-@tool
-def upload_file(filename: str, content: str) -> str:
-    """Save text content to a file in the uploads directory."""
-    safe_name = Path(filename).name
-    if not safe_name:
-        return "Error: Invalid filename."
-    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
-    target = UPLOADS_DIR / safe_name
-    target.write_text(content, encoding="utf-8")
-    return f"Saved '{safe_name}' ({len(content)} chars)."
-
-
-@tool
-def read_file(filename: str) -> str:
-    """Read and return the contents of a file from the uploads directory."""
-    safe_name = Path(filename).name
-    target = UPLOADS_DIR / safe_name
-    if not target.is_file():
-        return f"Error: File '{safe_name}' not found in uploads."
-    return target.read_text(encoding="utf-8")
-
-
-@tool
-def list_files() -> str:
-    """List all uploaded files in the uploads directory, newest first."""
-    if not UPLOADS_DIR.exists():
-        return "No files have been uploaded yet."
-    files = sorted(
-        (p for p in UPLOADS_DIR.iterdir() if p.is_file()),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    if not files:
-        return "No files have been uploaded yet."
-    return "Uploaded files (newest first):\n" + "\n".join(f"- {f.name}" for f in files)
-
-
-tools = [get_stock_price, search_web, upload_file, read_file, list_files]
-# binding the llm to these tools
-llm_with_tools = llm.bind_tools(tools)
 
 class ChatbotState(TypedDict):
     # LangGraph merges each node's returned messages into this conversation.
     messages: Annotated[list[BaseMessage], add_messages]
+
+
+class ChatStreamEvent(TypedDict, total=False):
+    type: Literal["text", "tool_start", "tool_end", "tool_error"]
+    text: str
+    name: str
+    run_id: str
 
 
 SYSTEM_PROMPT = SystemMessage(
@@ -152,36 +63,37 @@ SYSTEM_PROMPT = SystemMessage(
 )
 
 
-def chatNode(state: ChatbotState) -> ChatbotState:
-    response: AIMessageChunk | None = None
-    messages = [SYSTEM_PROMPT, *state["messages"]]
-    # Streaming inside the node lets chatbot.stream(..., stream_mode="messages")
-    # forward model chunks directly to the Streamlit frontend.
-    for chunk in llm_with_tools.stream(messages):
-        response = chunk if response is None else response + chunk
+def build_graph(
+    tools: list[BaseTool], checkpointer: BaseCheckpointSaver | None = None
+) -> CompiledStateGraph:
+    """Build the chatbot graph with tools discovered from the MCP server."""
+    llm_with_tools = llm.bind_tools(tools)
 
-    if response is None:
-        raise RuntimeError("The language model returned no response.")
+    async def chat_node(state: ChatbotState) -> ChatbotState:
+        response: AIMessageChunk | None = None
+        messages = [SYSTEM_PROMPT, *state["messages"]]
+        async for chunk in llm_with_tools.astream(messages):
+            response = chunk if response is None else response + chunk
 
-    # Preserve tool_calls on the assistant message so tools_condition can route to ToolNode.
-    return {
-        "messages": [
-            AIMessage(
-                content=response.content,
-                tool_calls=response.tool_calls,
-            )
-        ]
-    }
+        if response is None:
+            raise RuntimeError("The language model returned no response.")
 
-tools_node = ToolNode(tools=tools)
+        return {
+            "messages": [
+                AIMessage(
+                    content=response.content,
+                    tool_calls=response.tool_calls,
+                )
+            ]
+        }
 
-graph = StateGraph(ChatbotState)
-graph.add_node("chatNode", chatNode)
-graph.add_node("tools", tools_node)
-graph.add_edge(START, "chatNode")
-graph.add_conditional_edges("chatNode", tools_condition)
-graph.add_edge("tools", "chatNode")
-chatbot = graph.compile(checkpointer=checkpointer)
+    graph_builder = StateGraph(ChatbotState)
+    graph_builder.add_node("chatNode", chat_node)
+    graph_builder.add_node("tools", ToolNode(tools=tools))
+    graph_builder.add_edge(START, "chatNode")
+    graph_builder.add_conditional_edges("chatNode", tools_condition)
+    graph_builder.add_edge("tools", "chatNode")
+    return graph_builder.compile(checkpointer=checkpointer)
 
 
 def _extract_text(content: object) -> str:
@@ -197,10 +109,10 @@ def _extract_text(content: object) -> str:
     return ""
 
 
-def chat_stream(
+async def chat_stream(
     prompt: str, thread_id: str, config: dict | None = None
-) -> Iterator[str]:
-    """Yield assistant text chunks from one conversation's LangGraph thread."""
+) -> AsyncIterator[ChatStreamEvent]:
+    """Yield assistant text and tool activity from one LangGraph conversation."""
     if not prompt.strip():
         return
 
@@ -208,17 +120,104 @@ def chat_stream(
     if config:
         stream_config.update(config)
 
-    for message_chunk, metadata in chatbot.stream(
-        {"messages": [HumanMessage(content=prompt.strip())]},
-        config=stream_config,
-        stream_mode="messages",
-    ):
-        if metadata.get("langgraph_node") == "chatNode" and isinstance(
-            message_chunk, AIMessageChunk
+    tools = await MCP_CLIENT.get_tools()
+    async with async_checkpointer_factory(str(CHATBOT_DB_PATH)) as saver:
+        chatbot = build_graph(tools, checkpointer=saver)
+        async for event in chatbot.astream_events(
+            {"messages": [HumanMessage(content=prompt.strip())]},
+            config=stream_config,
+            version="v2",
         ):
-            text = _extract_text(message_chunk.content)
-            if text:
-                yield text
+            event_type = event.get("event")
+            run_id = event.get("run_id")
+            name = event.get("name")
+            if event_type == "on_tool_start":
+                yield {
+                    "type": "tool_start",
+                    "name": name or "tool",
+                    "run_id": run_id or "",
+                }
+            elif event_type == "on_tool_end":
+                yield {
+                    "type": "tool_end",
+                    "name": name or "tool",
+                    "run_id": run_id or "",
+                }
+            elif event_type == "on_tool_error":
+                yield {
+                    "type": "tool_error",
+                    "name": name or "tool",
+                    "run_id": run_id or "",
+                }
+            elif event_type == "on_chat_model_stream":
+                metadata = event.get("metadata", {})
+                chunk = event.get("data", {}).get("chunk")
+                if metadata.get("langgraph_node") == "chatNode" and isinstance(
+                    chunk, AIMessageChunk
+                ):
+                    text = _extract_text(chunk.content)
+                    if text:
+                        yield {"type": "text", "text": text}
+
+
+def _get_async_loop() -> asyncio.AbstractEventLoop:
+    global _ASYNC_LOOP
+    with _ASYNC_LOOP_LOCK:
+        if _ASYNC_LOOP is None:
+            _ASYNC_LOOP = asyncio.new_event_loop()
+            loop = _ASYNC_LOOP
+
+            def run_loop() -> None:
+                asyncio.set_event_loop(loop)
+                loop.run_forever()
+
+            threading.Thread(
+                target=run_loop,
+                name="chatbot-async-loop",
+                daemon=True,
+            ).start()
+        return _ASYNC_LOOP
+
+
+def chat_stream_sync(
+    prompt: str, thread_id: str, config: dict | None = None
+) -> Iterator[ChatStreamEvent]:
+    """Bridge the async chat stream to Streamlit without closing its event loop."""
+    events: queue.Queue[ChatStreamEvent | Exception | None] = queue.Queue()
+
+    async def produce_events() -> None:
+        try:
+            async for event in chat_stream(prompt, thread_id, config):
+                events.put(event)
+        except Exception as error:
+            events.put(error)
+        else:
+            events.put(None)
+
+    future = asyncio.run_coroutine_threadsafe(produce_events(), _get_async_loop())
+    try:
+        while True:
+            event = events.get()
+            if event is None:
+                future.result()
+                return
+            if isinstance(event, Exception):
+                raise event
+            yield event
+    finally:
+        if not future.done():
+            future.cancel()
+
+
+async def load_conversation(thread_id: str) -> list[BaseMessage]:
+    """Load one conversation from its LangGraph thread."""
+    tools = await MCP_CLIENT.get_tools()
+    async with async_checkpointer_factory(str(CHATBOT_DB_PATH)) as saver:
+        chatbot = build_graph(tools, checkpointer=saver)
+        state = await chatbot.aget_state(
+            config={"configurable": {"thread_id": thread_id}}
+        )
+        return state.values.get("messages", [])
 
 
 def generate_title(user_message: str, thread_id: str | None = None) -> str:
@@ -230,8 +229,15 @@ def generate_title(user_message: str, thread_id: str | None = None) -> str:
     return title[:40].rstrip() + ("..." if len(title) > 40 or len(words) > 5 else "")
 
 
-if __name__ == "__main__":
+async def _main() -> None:
     prompt = input("Enter your message: ")
-    for chunk in chat_stream(prompt, "cli"):
-        print(chunk, end="", flush=True)
+    async for event in chat_stream(prompt, "cli"):
+        if event["type"] == "tool_start":
+            print(f"\nUsing tool: {event['name']}")
+        elif event["type"] == "text":
+            print(event["text"], end="", flush=True)
     print()
+
+
+if __name__ == "__main__":
+    asyncio.run(_main())
